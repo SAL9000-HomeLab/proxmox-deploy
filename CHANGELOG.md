@@ -5,6 +5,12 @@ pushing a `vX.Y.Z` tag; the release workflow publishes the matching section.
 
 ## [Unreleased]
 
+- Changed: A Linux VM's cloud-init snippet now goes to shared storage when the cluster has one that allows
+  snippets: `snippets_storage` (`proxmox_defaults`, `proxmox` or per VM, default `auto`) picks the VM's disk
+  storage if it can hold snippets, else the shared storage that can (such as CephFS), else the node-local `local`
+  storage as before (with a warning). A snippet on `local` exists only on the node that deployed the VM, so after
+  a migration the VM failed to start elsewhere (`volume 'local:snippets/user-data-<vmid>' does not exist`).
+  Existing VMs: move them with ans-cleanup's `playbook_cloudinit_snippets_move.yml`.
 - Fixed: A Windows VM's `timezone` set to a common name such as `EST` failed the deploy ("The time zone ID 'EST' was not
   found"), which also skipped the Administrator password, the disk resize and the domain join. A name Windows doesn't
   know is now reported in the guest configuration notes instead of failing the deploy.

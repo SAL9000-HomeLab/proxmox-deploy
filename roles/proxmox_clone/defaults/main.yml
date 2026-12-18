@@ -5,7 +5,11 @@
 proxmox_defaults:
   node: pve01.lab.example.com
   storage: nfs_ssd
-  snippets_dir: /var/lib/vz/snippets
+  # Storage for Linux VMs' cloud-init snippet (user-data-<vmid>). "auto": the VM's disk storage if it can hold
+  # snippets, else the cluster's shared storage that can (e.g. CephFS with the "snippets" content type), else the
+  # node-local snippets_dir below, which only that node has (a migrated VM then can't start on another node).
+  snippets_storage: auto
+  snippets_dir: /var/lib/vz/snippets  # only for the node-local "local" storage
   disk_target: scsi0
   # linked_clone: false  # full clones by default; set true (here, in proxmox,
   #                      # proxmox_clone_behavior or per VM) for linked clones.

@@ -15,24 +15,80 @@
   register: userdata_render
   when: cloud_type == 'linux'
 
-- name: Resolve raw snippets dir from variables (safe)
-  ansible.builtin.set_fact:
-    _proxmox_snippets_raw: >-
-      {{ (
-          (proxmox.snippets_dir if (proxmox is defined and proxmox is mapping and 'snippets_dir' in proxmox) else
-            (proxmox_defaults.snippets_dir if (proxmox_defaults is defined and proxmox_defaults is mapping
-              and 'snippets_dir' in proxmox_defaults) else
-            '/var/lib/vz/snippets'
-            )
-          )
-        ) }}
-  run_once: false
+# Where the snippet goes. snippets_storage (per VM, then proxmox, then proxmox_defaults) names a storage; "auto" (the
+# default) picks, in order: the VM's own disk storage if it can hold snippets (a file storage such as NFS or CephFS
+# with the "snippets" content type), else the cluster's shared storage that can (the first by name, if several),
+# else the legacy node-local snippets_dir on "local". Only a shared storage lets the VM start on another node after
+# a migration: a file on a node's own storage stays on that node.
+- name: Read the cluster's storage definitions (Linux)
+  ansible.builtin.command:
+    cmd: pvesh get /storage --output-format json
+  delegate_to: "{{ node_name }}"
+  become: true
+  register: _proxmox_storages
+  changed_when: false
+  check_mode: false
+  when: cloud_type == 'linux'
 
-- name: Normalize snippets_dir_resolved (force leading slash, collapse doubles)
+- name: Choose the snippets storage (Linux)
   ansible.builtin.set_fact:
+    snippets_storage_resolved: >-
+      {%- set wanted = vm_item.snippets_storage | default(proxmox_cb.get('snippets_storage')
+                       | default(proxmox_defaults_cb.get('snippets_storage', 'auto'), true), true) -%}
+      {%- set ns = namespace(ok=[]) -%}
+      {%- for st in _proxmox_storages.stdout | from_json -%}
+        {%- if st.path is defined and 'snippets' in (st.content | default('')).split(',')
+               and not (st.disable | default(0) | int) -%}
+          {%- set ns.ok = ns.ok + [st] -%}
+        {%- endif -%}
+      {%- endfor -%}
+      {%- set names = ns.ok | map(attribute='storage') | list -%}
+      {%- set shared = ns.ok | selectattr('shared', 'defined') | selectattr('shared', 'equalto', 1)
+                       | map(attribute='storage') | sort | list -%}
+      {%- if wanted not in ['', 'auto'] -%}{{ wanted }}
+      {%- elif storage_name in names -%}{{ storage_name }}
+      {%- elif shared | length > 0 -%}{{ shared | first }}
+      {%- else -%}local{%- endif -%}
+    _proxmox_snippets_storages: "{{ _proxmox_storages.stdout | from_json }}"
+  when: cloud_type == 'linux'
+
+- name: Check the snippets storage can hold snippets (Linux)
+  ansible.builtin.assert:
+    that:
+      - _st | length == 1
+      - _st[0].path is defined
+      - snippets_storage_resolved == 'local' or 'snippets' in (_st[0].content | default('')).split(',')
+    fail_msg: >-
+      snippets_storage "{{ snippets_storage_resolved }}" must be a file storage (directory, NFS, CIFS, CephFS) whose
+      content includes "snippets" (e.g. pvesm set {{ snippets_storage_resolved }} --content <current>,snippets).
+      Ceph RBD and LVM storages can't hold snippets.
+    quiet: true
+  vars:
+    _st: "{{ _proxmox_snippets_storages | selectattr('storage', 'equalto', snippets_storage_resolved) | list }}"
+  when: cloud_type == 'linux'
+
+- name: Resolve the snippets directory (Linux)
+  ansible.builtin.set_fact:
+    # The legacy "local" fallback keeps honouring snippets_dir; any other storage uses <its path>/snippets.
     snippets_dir_resolved: >-
-      {{ ('/' ~ (_proxmox_snippets_raw | default('var/lib/vz/snippets'))) | regex_replace('/+','/') }}
-  run_once: false
+      {%- set st = _proxmox_snippets_storages | selectattr('storage', 'equalto', snippets_storage_resolved)
+                   | first -%}
+      {%- set legacy = proxmox_cb.get('snippets_dir')
+                       | default(proxmox_defaults_cb.get('snippets_dir', st.path ~ '/snippets'), true) -%}
+      {{ ('/' ~ (legacy if snippets_storage_resolved == 'local' else st.path ~ '/snippets'))
+         | regex_replace('/+', '/') }}
+    snippets_storage_shared: >-
+      {{ (_proxmox_snippets_storages | selectattr('storage', 'equalto', snippets_storage_resolved) | first).shared
+         | default(0) | int == 1 }}
+  when: cloud_type == 'linux'
+
+- name: Warn when the snippet stays on one node (Linux)
+  ansible.builtin.debug:
+    msg: >-
+      {{ vm_name }}: its cloud-init snippet goes to "{{ snippets_storage_resolved }}", which only {{ node_name }} has.
+      After a migration the VM won't start elsewhere. Allow snippets on a shared file storage (e.g. CephFS) or set
+      snippets_storage.
+  when: cloud_type == 'linux' and not (snippets_storage_shared | bool)
 
 - name: Ensure snippets directory exists on node (create if missing)
   ansible.builtin.file:
@@ -271,7 +327,9 @@
 
 - name: Build desired cicustom and ip/DNS strings (works for Linux & Windows)
   ansible.builtin.set_fact:
-    desired_cicustom: "{{ ('user=local:snippets/user-data-' ~ desired_vmid) if cloud_type == 'linux' else '' }}"
+    desired_cicustom: >-
+      {{ ('user=' ~ snippets_storage_resolved ~ ':snippets/user-data-' ~ desired_vmid)
+         if cloud_type == 'linux' else '' }}
     desired_ipconfig: >-
       {% if vm_ip is defined and vm_ip | length > 0 %}
       ip={{ vm_ip }}{% if vm_gateway is defined and vm_gateway | length > 0 %},gw={{ vm_gateway }}{% endif %}
