@@ -127,8 +127,16 @@ Variable reference:
   and SSH password auth off, so these keys are the only way in: the play fails before cloning a
   Linux VM that would get none. Set `linux_admin_ssh_keys` once (e.g. AWX extra vars or inventory).
 - `proxmox`: role-level defaults (merged with `proxmox_defaults`).
-  - `node`, `storage`, `snippets_dir`, `net_bridge`, `net_model`, `vlan`, `disk_target`,
+  - `node`, `storage`, `snippets_storage`, `snippets_dir`, `net_bridge`, `net_model`, `vlan`, `disk_target`,
     `linked_clone` (legacy `full_clone`), `sockets`, `cpu`, `memory`.
+  - `snippets_storage` (also per VM; default `auto`): where a Linux VM's cloud-init snippet
+    (`user-data-<vmid>`) is written and what `cicustom` points at. `auto` picks the VM's disk storage if it can hold
+    snippets (a file storage, such as NFS or CephFS, whose content includes `snippets`), else the cluster's shared
+    storage that can (the first by name), else the node-local `local` storage in `snippets_dir`. Only a shared
+    storage lets the VM start on another node after a migration, so `auto` on a cluster with RBD disks needs, for
+    example, CephFS with snippets allowed (`pvesm set cephfs --content <current>,snippets`); the play warns when
+    it falls back to `local`. A named storage must be a file storage with snippets allowed, or the play fails.
+    Existing VMs can be moved with ans-cleanup's `playbook_cloudinit_snippets_move.yml`.
   - `proxmox_defaults` also defines `timeout` and `timezone` keys, but no current task reads
     them — setting them has no effect. (`timeout` is unrelated to the guest-wait timeout below.)
 - `proxmox_clone_behavior`: optional dict, currently only `disk_target` and `linked_clone`
